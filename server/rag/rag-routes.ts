@@ -118,9 +118,10 @@ function extractNoteTarget(message: string): string {
   const idMatch = message.match(/\b(?:note\s*)?#?(\d{1,19})\b/i);
   if (idMatch) return idMatch[1];
   const cleaned = message
-    .replace(/^(what(?:'s| is)|show me|tell me|give me|what is in|what's in|content of|the content of)\s*/i, '')
-    .replace(/\s*(?:note|content|details?)\s*$/i, '')
+    .replace(/^(?:what(?:'s| is)\s+)?(?:the\s+)?(?:content(?:\s+of)?|what is in|what's in|in|show me|tell me|give me|show it again|what about its tags)\s*/i, '')
+    .replace(/^(?:of\s+)/i, '')
     .replace(/^(?:the\s+)?(?:note\s+)?/i, '')
+    .replace(/\s+(?:note|content|details?)$/i, '')
     .replace(/[?"'.]+$/g, '')
     .trim();
   return cleaned;
@@ -128,6 +129,14 @@ function extractNoteTarget(message: string): string {
 
 function isContentIntent(message: string): boolean {
   return /content of|what is in|what's in|what is the content|what(?:'s| is) the content now|content now|show (?:me )?(?:the )?(?:content|details)|tell me about|are you sure|show it again|what about its tags/i.test(message);
+}
+
+function isCountIntent(message: string): boolean {
+  return /how many|count|total|number of/i.test(message) && /note/i.test(message);
+}
+
+function isListAllIntent(message: string): boolean {
+  return /list all|list all of them|list all them|show all notes|what notes do i have|all of them|all them/i.test(message);
 }
 
 async function smartNoteContext(
@@ -189,7 +198,14 @@ async function smartNoteContext(
       );
     }
     const row = result.rows[0];
-    if (!row) return { context: 'No matching note was found.', sources: [] };
+    if (!row) {
+      const context = latest
+        ? 'You have no notes, so there is no latest or most recently updated note.'
+        : (resolvedTarget
+            ? `No note matched "${resolvedTarget}" in your Lakebase notes.`
+            : 'I could not determine which note you meant from the recent conversation.');
+      return { context, sources: [] };
+    }
     const tags = Array.isArray(row.tags) ? row.tags.map((tag) => tag.name).join(', ') : '';
     const context = [
       `Note ID: ${row.source_note_id}`,
@@ -664,6 +680,16 @@ export function setupRagRoutes(appkit: RagAppKit): void {
           return result.rows.reverse();
         });
         resolvedTarget = resolveReferenceFromHistory(history);
+        const directCountOrList = isCountIntent(parsed.data.message)
+          || isListAllIntent(parsed.data.message);
+        const directFallback = directCountOrList
+          ? await runKeywordFallback(
+              appkit,
+              userId,
+              parsed.data.message,
+              resolvedTarget
+            )
+          : undefined;
         const smart = await smartNoteContext(
           appkit.lakebase,
           userId,
@@ -672,7 +698,10 @@ export function setupRagRoutes(appkit: RagAppKit): void {
         );
         let sources: RagSource[];
         let context: string;
-        if (smart) {
+        if (directFallback) {
+          sources = directFallback.sources.map(fallbackSource);
+          context = directFallback.answer;
+        } else if (smart) {
           sources = smart.sources;
           context = smart.context;
         } else {
@@ -690,7 +719,9 @@ export function setupRagRoutes(appkit: RagAppKit): void {
 
         function deterministicContentAnswer(sources: RagSource[]): string {
           if (sources.length === 0) {
-            return 'No matching notes were found in your knowledge base.';
+            return resolvedTarget
+              ? `No note matched "${resolvedTarget}" in your Lakebase notes.`
+              : 'I could not determine which note you meant from the recent conversation.';
           }
           return sources.map((source) => (
             `The content of "${source.title}" (Note ${source.noteId ?? source.sourceId}) is:\n` +
@@ -710,8 +741,24 @@ export function setupRagRoutes(appkit: RagAppKit): void {
           max_tokens: Math.ceil(config.maxAnswerCharacters / 3),
         });
         const modelAnswer = extractAnswer(payload).trim();
-        const answer = modelAnswer
-          || (contentIntent ? deterministicContentAnswer(sources) : groundedAnswer(sources));
+        const modelSaidNoMatch = /no matching (?:note|notes)/i.test(modelAnswer);
+        const latestIntent = isLatestIntent(parsed.data.message) || isUpdatedIntent(parsed.data.message);
+        const answer =
+          directFallback && (!modelAnswer || modelSaidNoMatch)
+            ? directFallback.answer
+            : contentIntent && sources.length === 0
+              ? deterministicContentAnswer(sources)
+              : latestIntent && sources.length === 0
+                ? 'You have no notes, so there is no latest or most recently updated note.'
+                : contentIntent && (modelSaidNoMatch || !modelAnswer)
+                  ? deterministicContentAnswer(sources)
+                  : modelSaidNoMatch && sources.length > 0
+                    ? groundedAnswer(sources)
+                    : modelAnswer
+                      || directFallback?.answer
+                      || (contentIntent
+                          ? deterministicContentAnswer(sources)
+                          : groundedAnswer(sources));
         await withUserTransaction(appkit.lakebase, userId, async (client) => {
           await client.query(
             `INSERT INTO app.rag_chat_messages
