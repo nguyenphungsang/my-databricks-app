@@ -52,14 +52,15 @@ function fallbackAnswer(sources: AssistantSource[]): string {
 }
 
 function isNoteCountRequest(message: string): boolean {
-  return /how many|count|total/i.test(message) && /note/i.test(message);
+  return /how many|count|total|number of/i.test(message) && /note/i.test(message);
 }
 
 function isListAllNotesRequest(message: string): boolean {
-  return /list|show all|all notes/i.test(message);
+  return /list all|list all of them|list all them|show all notes|what notes do i have|all of them|all them/i.test(message);
 }
 
 function archivedListMode(message: string): 'active' | 'archived' | 'include' {
+  if (/list all|show all|all of them|all them|what notes do i have/i.test(message)) return 'include';
   if (!/archived/i.test(message)) return 'active';
   if (/show all archived|list all archived|all archived/i.test(message)) return 'archived';
   return 'include';
@@ -70,7 +71,7 @@ function countAnswer(activeCount: number, archivedCount: number): string {
   const activeNoun = activeCount === 1 ? 'note' : 'notes';
   const archivedNoun = archivedCount === 1 ? 'note' : 'notes';
   const totalNoun = totalCount === 1 ? 'note' : 'notes';
-  return `You have ${activeCount} active ${activeNoun} and ${archivedCount} archived ${archivedNoun}, for ${totalCount} total ${totalNoun}.`;
+  return `You have ${activeCount} active ${activeNoun} and ${archivedCount} archived ${archivedNoun} (${totalCount} total ${totalNoun}).`;
 }
 
 function groundedFallbackAnswer(sources: AssistantSource[]): string {
@@ -98,9 +99,10 @@ function contentTarget(message: string): string {
   const id = message.match(/\b(?:note\s*)?#?(\d{1,19})\b/i)?.[1];
   if (id) return id;
   return message
-    .replace(/^(what(?:'s| is)|show me|tell me|give me|what is in|what's in|content of|the content of)\s*/i, '')
-    .replace(/\s*(?:note|content|details?)\s*$/i, '')
+    .replace(/^(?:what(?:'s| is)\s+)?(?:the\s+)?(?:content(?:\s+of)?|what is in|what's in|in|show me|tell me|give me|show it again|what about its tags)\s*/i, '')
+    .replace(/^(?:of\s+)/i, '')
     .replace(/^(?:the\s+)?(?:note\s+)?/i, '')
+    .replace(/\s+(?:note|content|details?)$/i, '')
     .replace(/[?"'.]+$/g, '')
     .trim();
 }
@@ -173,10 +175,19 @@ export async function runKeywordFallback(
       );
       return result.rows[0];
     });
-    if (!row) return { answer: 'No matching note was found.', sources: [], mode: 'retrieval' };
+    if (!row) {
+      const answer = intent === 'content'
+        ? (resolvedTarget
+            ? `No note matched "${resolvedTarget}" in your Lakebase notes.`
+            : 'I could not determine which note you meant from the recent conversation.')
+        : 'You have no notes, so there is no latest or most recently updated note.';
+      return { answer, sources: [], mode: 'retrieval' };
+    }
     const tags = row.tags?.map((tag) => tag.name).join(', ') || 'none';
     const answer = intent === 'content'
-      ? `The content of "${row.title}" (Note ${row.id}) is:\n${row.content ?? ''}`
+      ? (row.content?.trim()
+          ? `The content of "${row.title}" (Note ${row.id}) is:\n${row.content}`
+          : `The note "${row.title}" (Note ${row.id}) currently has no content (it is empty).`)
       : `${row.title} (Note ${row.id})\nStatus: ${row.status === 'archived' ? 'archived' : 'active'}\nTags: ${tags}\nCreated: ${row.created_at}\nUpdated: ${row.updated_at}\n\nFull content:\n${row.content ?? ''}`;
     return { answer, sources: [row], mode: 'retrieval' };
   }
@@ -201,23 +212,14 @@ export async function runKeywordFallback(
   }
 
   if (isListAllNotesRequest(message)) {
-    const mode = archivedListMode(message);
     const sources = await withUserTransaction(appkit.lakebase, userId, (client) =>
-      listNoteSources(client, userId, mode)
+      listNoteSources(client, userId, 'include')
     );
-    const noun = sources.length === 1 ? 'note' : 'notes';
-    const scope = mode === 'archived'
-      ? 'archived'
-      : mode === 'include'
-        ? 'active and archived'
-        : 'active';
-    const answer = sources.length > 0
-      ? `Based on ${sources.length} ${scope} ${noun}:`
-      : mode === 'archived'
-        ? 'No archived notes were found.'
-        : mode === 'include'
-          ? 'No notes were found.'
-          : 'No active notes were found.';
+    const answer = sources.length === 0
+      ? 'You have no notes.'
+      : `I found ${sources.length} notes:\n${sources.map((source, index) =>
+          `${index + 1}. ${source.title} (Note ${source.id}) — ${source.status === 'archived' ? 'archived' : 'active'} — Created: ${source.created_at ?? 'unavailable'} — Updated: ${source.updated_at ?? 'unavailable'}`
+        ).join('\n')}`;
     return { answer, sources, mode: 'retrieval' };
   }
 
@@ -527,7 +529,9 @@ export function setupAssistantRoutes(appkit: AssistantAppKit): void {
               ? 'active and archived'
               : 'active';
           const answer = sources.length > 0
-            ? `Based on ${sources.length} ${scope} ${noun}:`
+            ? `I found ${sources.length} ${scope} ${noun}:\n${sources.map((source, index) =>
+                `${index + 1}. ${source.title} (Note ${source.id}) — ${source.status === 'archived' ? 'archived' : 'active'} — Created: ${source.created_at ?? 'unavailable'} — Updated: ${source.updated_at ?? 'unavailable'}`
+              ).join('\n')}`
             : mode === 'archived'
               ? 'No archived notes were found.'
               : mode === 'include'
